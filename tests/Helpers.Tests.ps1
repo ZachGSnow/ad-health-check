@@ -165,6 +165,56 @@ Describe 'Get-DangerousRights' {
         @(Get-DangerousRights (New-Rule 32 $someProperty)).Count | Should -Be 0
     }
     It 'ignores deny rules' { @(Get-DangerousRights (New-Rule 983551 -Type 'Deny')).Count | Should -Be 0 }
+    It 'ignores rules limited to one object type, even full control' {
+        # Exchange setup grants full control limited to dynamic distribution lists on the domain root
+        $dynamicDistributionList = [guid]'018849b0-a981-11d2-a9ff-00c04f8eedd8'
+        @(Get-DangerousRights (New-Rule 983551 $dynamicDistributionList)).Count | Should -Be 0
+        @(Get-DangerousRights (New-Rule (262144 + 524288) $dynamicDistributionList)).Count | Should -Be 0
+    }
+}
+
+Describe 'Get-ReplicationRights' {
+    BeforeAll {
+        function New-Rule {
+            param([int]$Rights, [guid]$ObjectType = [guid]::Empty, [string]$Inheritance = 'All',
+                [guid]$InheritedObjectType = [guid]::Empty, [string]$Type = 'Allow')
+            [pscustomobject]@{
+                AccessControlType = $Type; ActiveDirectoryRights = $Rights; ObjectType = $ObjectType
+                InheritanceType = $Inheritance; InheritedObjectType = $InheritedObjectType
+            }
+        }
+        $getChanges              = [guid]'1131f6aa-9c07-11d1-f79f-00c04fc2dcd2'
+        $getChangesAll           = [guid]'1131f6ad-9c07-11d1-f79f-00c04fc2dcd2'
+        $resetPassword           = [guid]'00299570-246d-11d0-a768-00aa006e0529'
+        $dynamicDistributionList = [guid]'018849b0-a981-11d2-a9ff-00c04f8eedd8'
+        $userClass               = [guid]'bf967aba-0de6-11d0-a285-00aa003049e2'
+        $domainClass             = [guid]'19195a5b-6da0-11d0-afd3-00c04fd930c9'
+    }
+
+    It 'counts full control over the domain as both rights' {
+        Get-ReplicationRights (New-Rule 983551) | Should -Be @('Get-Changes', 'Get-Changes-All')
+    }
+    It 'counts all extended rights as both rights' {
+        Get-ReplicationRights (New-Rule 256) | Should -Be @('Get-Changes', 'Get-Changes-All')
+    }
+    It 'names a single replication right' {
+        Get-ReplicationRights (New-Rule 256 $getChangesAll) | Should -Be @('Get-Changes-All')
+        Get-ReplicationRights (New-Rule 256 $getChanges) | Should -Be @('Get-Changes')
+    }
+    It 'ignores full control limited to another object type (Exchange, dynamic distribution lists)' {
+        @(Get-ReplicationRights (New-Rule 983551 $dynamicDistributionList)).Count | Should -Be 0
+    }
+    It 'ignores rules that only reach child objects' {
+        @(Get-ReplicationRights (New-Rule 983551 -Inheritance 'Descendents')).Count | Should -Be 0
+        @(Get-ReplicationRights (New-Rule 983551 -InheritedObjectType $userClass)).Count | Should -Be 0
+    }
+    It 'keeps rules whose inherited object type is the domain itself' {
+        Get-ReplicationRights (New-Rule 983551 -InheritedObjectType $domainClass) | Should -Be @('Get-Changes', 'Get-Changes-All')
+    }
+    It 'ignores deny rules and unrelated extended rights' {
+        @(Get-ReplicationRights (New-Rule 983551 -Type 'Deny')).Count | Should -Be 0
+        @(Get-ReplicationRights (New-Rule 256 $resetPassword)).Count | Should -Be 0
+    }
 }
 
 Describe 'Small helpers' {

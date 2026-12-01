@@ -606,19 +606,51 @@ function Get-AdAcl {
 function Get-DangerousRights {
     # Names the high-impact rights one access rule grants (empty when it grants none).
     # Property-specific write rules are ignored on purpose: AD has dozens of those by default.
+    # A rule limited to one object type (ObjectType set) only reaches that class, property or
+    # extended right, so it grants none of these on the object itself, not even when its rights
+    # read GenericAll. Exchange setup, for one, gives its groups full control limited to dynamic
+    # distribution lists on the domain root and AdminSDHolder.
     param($Rule)
     $granted = @()
     if ("$($Rule.AccessControlType)" -ne 'Allow') { return $granted }
+    if (($null -ne $Rule.ObjectType) -and ($Rule.ObjectType -ne $EmptyGuid)) { return $granted }
     $rights = [int]$Rule.ActiveDirectoryRights
-    $wholeObject = ($Rule.ObjectType -eq $EmptyGuid)
     if (($rights -band $ADR.GenericAll) -eq $ADR.GenericAll) {
         $granted += 'full control'
     } else {
         if (($rights -band $ADR.WriteDacl) -ne 0) { $granted += 'change permissions' }
         if (($rights -band $ADR.WriteOwner) -ne 0) { $granted += 'take ownership' }
-        if ((($rights -band $ADR.WriteProperty) -ne 0) -and $wholeObject) { $granted += 'write all properties' }
-        if ((($rights -band $ADR.ExtendedRight) -ne 0) -and $wholeObject) { $granted += 'all extended rights' }
+        if (($rights -band $ADR.WriteProperty) -ne 0) { $granted += 'write all properties' }
+        if (($rights -band $ADR.ExtendedRight) -ne 0) { $granted += 'all extended rights' }
     }
+    return $granted
+}
+
+function Get-ReplicationRights {
+    # Names the replication (DCSync) rights one access rule on the domain root grants on the domain
+    # itself (empty when it grants none). Rules that only reach child objects grant none: those
+    # inherited by children only, and those limited to child objects of another class through
+    # InheritedObjectType. Rules limited to another object type grant none either: full control
+    # limited to dynamic distribution lists, as Exchange setup grants it, is not DCSync.
+    param($Rule)
+    $granted = @()
+    if ("$($Rule.AccessControlType)" -ne 'Allow') { return $granted }
+    if ("$($Rule.InheritanceType)" -eq 'Descendents' -or "$($Rule.InheritanceType)" -eq 'Children') { return $granted }
+    $domainClass = '19195a5b-6da0-11d0-afd3-00c04fd930c9'   # schemaIDGUID of domainDNS
+    $inheritedType = "$($Rule.InheritedObjectType)".ToLower()
+    if ($inheritedType -and $inheritedType -ne "$EmptyGuid" -and $inheritedType -ne $domainClass) { return $granted }
+    $rights = [int]$Rule.ActiveDirectoryRights
+    $objectType = "$($Rule.ObjectType)".ToLower()
+    $wholeObject = (-not $objectType) -or ($objectType -eq "$EmptyGuid")
+    if ((($rights -band $ADR.GenericAll) -eq $ADR.GenericAll) -and $wholeObject) { return @('Get-Changes', 'Get-Changes-All') }
+    if (($rights -band $ADR.ExtendedRight) -eq 0) { return $granted }
+    if ($wholeObject) { return @('Get-Changes', 'Get-Changes-All') }
+    $replicationRights = @{
+        '1131f6aa-9c07-11d1-f79f-00c04fc2dcd2' = 'Get-Changes'
+        '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2' = 'Get-Changes-All'
+        '89e95b76-444d-4c62-991a-0facbeda640c' = 'Get-Changes-In-Filtered-Set'
+    }
+    if ($replicationRights.ContainsKey($objectType)) { $granted = @($replicationRights[$objectType]) }
     return $granted
 }
 
@@ -709,9 +741,12 @@ function Test-AclTarget {
         if ($class -eq 'Safe' -or $AlsoSafe -contains $sid) { continue }
         $rights = @(Get-DangerousRights $rule)
         if ($rights.Count -eq 0) { continue }
-        # Rules that only apply to objects underneath are still reported, and labelled as such
+        # Rules that only apply to objects underneath are still reported, and labelled as such.
+        # That includes rules with an InheritedObjectType, which are meant for child objects of one
+        # class (Exchange setup's change-permissions right on every user object, for one).
         $scopeNote = ''
-        if ("$($rule.InheritanceType)" -eq 'Descendents' -or "$($rule.InheritanceType)" -eq 'Children') { $scopeNote = ' on child objects' }
+        $childClassOnly = ($null -ne $rule.InheritedObjectType) -and ($rule.InheritedObjectType -ne $EmptyGuid)
+        if ("$($rule.InheritanceType)" -eq 'Descendents' -or "$($rule.InheritanceType)" -eq 'Children' -or $childClassOnly) { $scopeNote = ' on child objects' }
         if (-not $byPrincipal.ContainsKey($sid)) { $byPrincipal[$sid] = New-Object System.Collections.Generic.List[string] }
         foreach ($right in $rights) {
             $rightText = $right + $scopeNote
@@ -2526,7 +2561,8 @@ try {
                 $fullControl = (($ruleRights -band $ADR.GenericAll) -eq $ADR.GenericAll)
                 $hasExtended = (($ruleRights -band $ADR.ExtendedRight) -ne 0)
                 $enrollScope = ($rule.ObjectType -eq $EmptyGuid) -or ("$($rule.ObjectType)" -eq $enrollGuid)
-                if ($fullControl -or ($hasExtended -and $enrollScope)) { $enrollers[$ruleSid] = $ruleClass }
+                # Full control only allows enrolment when the rule is not limited to another object type
+                if (($fullControl -or $hasExtended) -and $enrollScope) { $enrollers[$ruleSid] = $ruleClass }
                 $editRights = @(Get-DangerousRights $rule | Where-Object { $_ -ne 'all extended rights' })
                 if ($editRights.Count -gt 0) { $editors[$ruleSid] = $ruleClass }
             }
@@ -2894,24 +2930,10 @@ try {
     # --- Replication (DCSync) rights: whoever holds both rights can read every password hash in the domain
     Write-Sub 'Replication (DCSync) rights on the domain'
     try {
-    $replicationRights = @{
-        '1131f6aa-9c07-11d1-f79f-00c04fc2dcd2' = 'Get-Changes'
-        '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2' = 'Get-Changes-All'
-        '89e95b76-444d-4c62-991a-0facbeda640c' = 'Get-Changes-In-Filtered-Set'
-    }
     $rootAcl = Get-AdAcl -DN $DomDN -Server $PDC
     $replicationHolders = @{}
     foreach ($rule in $rootAcl.Rules) {
-        if ("$($rule.AccessControlType)" -ne 'Allow') { continue }
-        if ("$($rule.InheritanceType)" -eq 'Descendents' -or "$($rule.InheritanceType)" -eq 'Children') { continue }
-        $ruleRights = [int]$rule.ActiveDirectoryRights
-        $granted = @()
-        if (($ruleRights -band $ADR.GenericAll) -eq $ADR.GenericAll) { $granted = @('Get-Changes', 'Get-Changes-All') }
-        elseif (($ruleRights -band $ADR.ExtendedRight) -ne 0) {
-            $rightGuid = "$($rule.ObjectType)".ToLower()
-            if ($rule.ObjectType -eq $EmptyGuid) { $granted = @('Get-Changes', 'Get-Changes-All') }
-            elseif ($replicationRights.ContainsKey($rightGuid)) { $granted = @($replicationRights[$rightGuid]) }
-        }
+        $granted = @(Get-ReplicationRights $rule)
         if ($granted.Count -eq 0) { continue }
         $holderSid = "$($rule.IdentityReference.Value)"
         if (-not $replicationHolders.ContainsKey($holderSid)) { $replicationHolders[$holderSid] = New-Object System.Collections.Generic.List[string] }

@@ -123,12 +123,12 @@ Install-Module Pester -RequiredVersion 6.2.0 -Scope CurrentUser -Force -SkipPubl
 .\tests\run-tests.ps1
 ```
 
-84 Pester tests run in CI on Windows PowerShell 5.1 and PowerShell 7. They never run the
+92 Pester tests run in CI on Windows PowerShell 5.1 and PowerShell 7. They never run the
 health check itself; they load its functions from the parsed file and check:
 
-- OS support decisions, the patch-level verdict, trust delegation bits, ACL rights, the AD CS
-  template rules (ESC1-3, 9, 13, 15, 17), reading a CA's own permissions (ESC7), privileged
-  group expansion, table output and the date and name helpers.
+- OS support decisions, the patch-level verdict, trust delegation bits, ACL rights and
+  replication (DCSync) rights, the AD CS template rules (ESC1-3, 9, 13, 15, 17), reading a CA's
+  own permissions (ESC7), privileged group expansion, table output and the date and name helpers.
 - That the script parses, is plain ASCII and has help for every parameter.
 - That it is read-only: every command it calls is on a reviewed list, native tools only get
   read-only arguments, and nothing writes through .NET.
@@ -167,6 +167,12 @@ health check itself; they load its functions from the parsed file and check:
   rule, decoding the CA's permissions) and parse-checked otherwise (reading the issuance policy
   links, reading the CA's registry over WinRM, the permissions on the PKI objects in AD). None has
   run against a live CA yet.
+- The permission checks count full control, and all extended rights, only for access rules that
+  cover the whole object, and label rules meant for one class of child object "on child
+  objects". A production run had reported Exchange's full control over dynamic distribution
+  lists on the domain root as two DCSync FAILs. The DCSync and key-object rules are unit tested
+  (`Get-ReplicationRights`, `Get-DangerousRights`) and were checked against that domain's saved
+  root permissions; the certificate template enroller rule and the label are parse-checked only.
 - Not covered: DCs with a non-English display language, the Entra Connect last-run time
   comparison when the server's time zone is not UTC, and LAPS coverage for computers that
   back up to Entra ID only (they count as missing; the run says so).
